@@ -3,7 +3,7 @@ layout: post
 title: "Windows 10・11と.NET Frameworkの標準搭載バージョン一覧"
 description: "Windows 10・11とIoT Enterpriseに標準搭載される.NET Frameworkのバージョンと、Visual Studioの標準構成で選べるターゲットをまとめます。"
 date: 2026-11-10 12:00:00 +0900
-updated: 2026-11-22 00:00:00 +0900
+updated: 2026-12-01 00:00:00 +0900
 categories: [Windows]
 tags: [.NET Framework, Windows 10, Windows 11, IoT, Visual Studio]
 ---
@@ -32,19 +32,6 @@ OSの標準搭載版より新しい.NET Framework 4.xを後からWindows更新�
 
 Windows 10は、**1903以降なら.NET Framework 4.8を標準搭載**しています。
 
-### Windows 10 IoT Enterprise（LTSB／LTSC）
-
-| 製品 | ベースのWindows 10 | OSビルドの先頭 | 標準搭載.NET Framework |
-|---|---|---|---|
-| IoT Enterprise LTSB 2015 | 1507 | 10240 | 4.6 |
-| IoT Enterprise LTSB 2016 | 1607 | 14393 | 4.6.2 |
-| IoT Enterprise LTSC 2019 | 1809 | 17763 | 4.7.2 |
-| IoT Enterprise LTSC 2021 | 21H2 | 19044 | 4.8 |
-
-ベースOSとビルド番号は[Microsoft LearnのWindows IoT Enterpriseリリース履歴](https://learn.microsoft.com/ja-jp/windows/iot/iot-enterprise/whats-new/release-history)、標準搭載の.NET Frameworkは[Microsoft LearnのWindows 10標準搭載表](https://learn.microsoft.com/ja-jp/dotnet/framework/install/on-windows-and-server#windows-10)に基づく。
-
-Windows 10 IoT Coreは別製品です。
-
 ## Windows 11
 
 | Windows 11のバージョン | 標準搭載.NET Framework |
@@ -59,7 +46,23 @@ Windows 10 IoT Coreは別製品です。
 
 Windows 11は、**初期版が4.8、22H2以降の上記バージョンは4.8.1**です。21H2も後から4.8.1へ更新できます。
 
-Windows 11 IoT EnterpriseもベースOSに対応します。IoT Enterprise LTSC 2024は24H2ベースで、標準搭載は4.8.1です。
+## Windows 10・11 Enterprise LTSC／IoT Enterprise LTSC
+
+LTSC（Long-Term Servicing Channel）は、同一世代のOSを長期間利用するためのサービスチャネルです。2015年版・2016年版はLTSB（Long-Term Servicing Branch）と呼ばれていました。
+
+| Windows Enterprise | Windows IoT Enterprise | ベースOSのバージョン | OSビルドの先頭 | 標準搭載.NET Framework |
+|---|---|---|---:|---|
+| Windows 10 Enterprise LTSB 2015 | Windows 10 IoT Enterprise LTSB 2015 | 1507 | 10240 | 4.6 |
+| Windows 10 Enterprise LTSB 2016 | Windows 10 IoT Enterprise LTSB 2016 | 1607 | 14393 | 4.6.2 |
+| Windows 10 Enterprise LTSC 2019 | Windows 10 IoT Enterprise LTSC 2019 | 1809 | 17763 | 4.7.2 |
+| Windows 10 Enterprise LTSC 2021 | Windows 10 IoT Enterprise LTSC 2021 | 21H2 | 19044 | 4.8 |
+| Windows 11 Enterprise LTSC 2024 | Windows 11 IoT Enterprise LTSC 2024 | 24H2 | 26100 | 4.8.1 |
+
+各LTSCのベースOSとビルド番号は[Microsoft LearnのWindows Enterprise LTSCの概要](https://learn.microsoft.com/ja-jp/windows/whats-new/ltsc/overview)および[Windows IoT Enterpriseリリース履歴](https://learn.microsoft.com/ja-jp/windows/iot/iot-enterprise/whats-new/release-history)、標準搭載の.NET Frameworkは[Windowsの標準搭載表](https://learn.microsoft.com/ja-jp/dotnet/framework/install/on-windows-and-server)に基づきます。
+
+Enterprise LTSCとIoT Enterprise LTSCは同じ世代であれば標準搭載版の判断基準は同じです。ただし、OEMによる初期構成や後からの更新によって実際の導入版は異なることがあります。Windows 10 IoT Coreは別製品です。
+
+例えば、Windows 10 LTSC 2021とWindows 11 LTSC 2024の両方を対象とする場合、.NET Framework 4.8をターゲットにすれば双方の標準搭載版で実行要件を満たせます。
 
 ## Visual Studioと.NET Frameworkのターゲット対応
 
@@ -123,9 +126,10 @@ reg query "HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" /v Release
 
 ## 参考資料
 
-確認日：2026-11-18。Windows 11の表は21H2～25H2の範囲です。
+確認日：2026-11-18（LTSC対応表は2026-12-01更新）。Windows 11の表は21H2～25H2の範囲です。
 
 - [Microsoft：Windowsと.NET Frameworkの標準搭載表](https://learn.microsoft.com/ja-jp/dotnet/framework/install/on-windows-and-server)
+- [Microsoft：Windows Enterprise LTSCの概要](https://learn.microsoft.com/ja-jp/windows/whats-new/ltsc/overview)
 - [Microsoft：Windows IoT Enterpriseリリース履歴](https://learn.microsoft.com/ja-jp/windows/iot/iot-enterprise/whats-new/release-history)
 - [Microsoft：インストールされた.NET Frameworkの確認方法](https://learn.microsoft.com/ja-jp/dotnet/framework/install/how-to-determine-which-versions-are-installed)
 - [Microsoft：.NET Framework 4.8.1の発表](https://devblogs.microsoft.com/dotnet/announcing-dotnet-framework-481/)
