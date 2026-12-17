@@ -1,14 +1,19 @@
 ---
 layout: post
-title: "WinForms：TextBoxのはみ出した文字列をToolTipで表示"
-description: "TextBoxを継承して、表示幅を超えるファイル名やパスをホバー時に表示するC#コード。"
+title: ".NET 開発リファレンス"
+description: "C#、WinForms、WPFなど.NET開発で参照する技術情報・再利用可能なコードスニペット集。"
 date: 2026-12-17 00:00:00 +0900
 updated: 2026-12-17 00:00:00 +0900
+permalink: /articles/dotnet-reference/
 categories: [".NET"]
-tags: ["C#", WinForms, TextBox, ToolTip, ".NET Framework 4.8"]
+tags: [".NET", "C#", WinForms, TextBox, ToolTip, ".NET Framework 4.8"]
 ---
 
-## AutoToolTipTextBox
+.NET開発で使う参考情報やコードスニペットを、分野別にまとめるページ。
+
+## WinForms
+
+### TextBoxのはみ出した文字列をToolTipで表示（AutoToolTipTextBox）
 
 単一行のTextBoxに文字列が収まらない場合だけ、マウスホバーで全文を表示する。C# / .NET Framework 4.8 向け。
 
