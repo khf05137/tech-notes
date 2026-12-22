@@ -1,13 +1,15 @@
 ---
 layout: post
 title: "ndsノード間通信"
-description: "NDSv3でAD変換データを収集・演算・制御出力する4ノード構成。SubscriptionとReplicationの使い分け、C++ API一覧、スレッドの開始・停止をまとめます。"
+description: "NDSv3でAD変換データを収集・演算し、装置へ直接出力する構成とDAN・SDNプラグインで保存・配信する構成を紹介します。C++ API一覧とXML設定の確認方法を掲載。"
 date: 2026-12-22 00:00:00 +0900
 categories: [NDS]
-tags: [NDSv3, NDS3, ITER, CODAC, "C++", EPICS, PV, Subscription, Replication]
+tags: [NDSv3, NDS3, ITER, CODAC, "C++", EPICS, PV, Subscription, Replication, NDS-DAN, NDS-SDN, XML]
 ---
 
 別々のプロセスで動かしていた収集・演算・出力を、同じNDSプロセスにまとめる例です。**収集から演算、演算から出力への受け渡しには `subscribeTo()` を使います。** 管理ノードでも下位ノードと同じ計測値を公開したいときは `replicateFrom()` を使います。どちらもNDS Coreの機能で、受け渡しにEPICSやソケット通信を介する必要はありません。
+
+DANとSDNだけに出力する場合は、[NDS-DANとNDS-SDNプラグイン](#nds-plugins)に、OutputNodeを省いた構成と移行手順をまとめています。
 
 APIをすぐ探すには、Cosylabの[クラス一覧][classes]・[メンバー関数索引][members]・[データ入出力][io]・[収集スレッドの実装例][scope]が便利です。
 
@@ -240,6 +242,118 @@ void OutputNode::onControl(const timespec& ts, const double& value)
 | 配列の寿命 | コールバック終了後も使う配列はコピーするか、所有権を管理したバッファに保存 |
 | 停止・再開 | 読み取り待ち中にも停止できるか、再開時に古い制御値が残らないか確認 |
 
+## NDS-DANとNDS-SDNプラグイン
+{: #nds-plugins }
+
+**演算結果の出力先がDANとSDNだけなら、両プラグインに送信を任せ、専用のOutputNodeを省けます。** ここでは、上の4ノード構成から装置への直接出力を外し、演算結果を保存用とリアルタイム配信用の2系統へ渡す構成を考えます。
+
+プラグイン自体が、特定の機能を実装したNDSデバイスドライバーです。開発者は利用するドライバーをシステムに組み込み、どのPVをどこへ送るかをXMLで指定します。運転中はプラグインが下位APIを呼び出すので、演算側は結果をPVに発行するだけで済みます。
+
+### プロセス統合で何が変わるか
+
+| 処理 | 統合前の例 | 統合後の例 |
+|---|---|---|
+| 計測 | 第1プロセスがAD変換データを取得 | AcquisitionNodeが収集スレッドで取得し、RawDataを発行 |
+| 受け渡し | 第1プロセスから第2プロセスへ送信 | CalculationNodeのInputDataがRawDataを購読 |
+| 演算 | 第2プロセスが受信データを処理 | CalculationNodeが演算し、Resultを発行 |
+| アーカイブ | 第2プロセスがDAN APIを呼ぶ | NDS-DANがResultを受け取り、DAN APIを使って保存系に送信 |
+| リアルタイム配信 | 第2プロセスがSDN APIを呼ぶ | NDS-SDNがResultをTopicに格納し、SDN-core APIを使って配信 |
+| 全体管理 | プロセスごとの起動・停止 | SystemNodeが各処理の準備状態と開始・停止の順序を管理 |
+
+この例では、管理・収集・演算の3つをアプリケーション側で用意し、送信には2つの既存プラグインを使います。**同じResultを両方のプラグインで購読できるので、送信先が2つあるという理由だけでReplicationを追加する必要はありません。** 生波形も保存したい場合は、収集側のRawDataをDANの保存対象に追加する構成も考えられます。
+
+旧OutputNodeに単位変換、データの整形、出力可否の判定などが含まれていた場合は、その処理をどこで引き継ぐか決めます。独自の装置I/Oが残るなら、前半のOutputNodeとプラグインを併用できます。
+
+### 2つのプラグインとXMLの役割
+
+[IAEA技術会議の発表資料の8ページ][plugins-slide]と[技術論文の図3・NDS Plugins節][plugins-paper]に、接続の仕組みがまとまっています。
+
+| 項目 | NDS-DAN | NDS-SDN |
+|---|---|---|
+| ネットワーク | Data Archiving Network | Synchronous Databus Network |
+| 主な用途 | 計測値や演算結果のアーカイブ | 他システムへの低遅延データ配信 |
+| 入力 | 保存するスカラーや配列のNDS PV | Topicの各フィールドに対応するNDS PV |
+| XMLで関連付ける先 | DAN Streamer | SDN Topicのフィールド |
+| 下位API | DAN API | SDN-core API |
+| 送信動作 | 設定したデータを保存系に送信 | 特定のPVの更新時、または指定した周期で発行 |
+
+**NDS-DAN** では、保存するデータの供給元となるPVとDAN Streamerとの対応を設定します。例えば、RawDataは波形として、Resultは演算結果として保存する場合、それぞれの型、要素数、計測時刻を旧システムと照合します。書き込みの単位、バッファの扱い、停止時に未送信データを送り切る方法は配布版で確認します。
+
+**NDS-SDN** では、発表資料に2種類のXMLが登場します。一方でTopicの識別情報とデータ構造を定義し、もう一方で各フィールドとNDS PVを関連付けます。Topicにはスカラー、配列、それらを組み合わせた構造体を含められます。既存の受信側をそのまま使う場合、元のTopic定義を流用できるか最初に確認します。
+
+例えば、演算周期が1 msでSDNの送信周期が10 msなら、1回の配信の間に約10回の演算結果が発生します。全結果を保存する要件と最新値を周期配信する要件は別々に確認します。複数のPVを一つのTopicに束ねる場合は、どのPVの更新を送信の契機にするか、異なる計測周期の値が混ざらないかも確認します。
+
+### XMLを置くだけで動くのか
+
+**XMLは接続や送信条件を指定する設定です。** 任意のディレクトリに置くだけでプラグインが自動検出され、起動するという仕様は公開資料では確認できません。次のように導入・起動時の作業と運転中の動作を分けて考えます。
+
+| 段階 | 確認すること |
+|---|---|
+| 導入 | 使用中のCODAC配布版に対象プラグインと依存ライブラリが入っているか |
+| ロード・生成 | 既存の起動スクリプトや管理コードのどこでドライバーをロードし、インスタンスを作るか |
+| 設定 | XMLのパスをどこで指定するか。発行元PVの内部名、型、配列長が一致しているか |
+| 初期化・開始 | PVの名前解決と購読が成立し、StreamerとPublisherが準備できたことをどう判定するか |
+| 運転 | 演算側がPVを更新し、各プラグインが設定に従って送信する |
+| 通常停止 | 収集を停止し、残った演算や送信の完了を確認してからリソースを解放する |
+
+EPICS IOCを使う構成では、[技術論文の3ページ][driver-paper]に、起動スクリプト `st.cmd` でドライバーをインスタンス化し、データベースを読み込む例があります。既存の起動設定がこの役割を持つなら、管理ノードで同じインスタンスを二重に生成しないようにします。プラグイン固有のロードコマンド、XML指定引数、StateMachineとの連携方法は利用版の例に合わせます。
+
+### 演算側のC++と設定の対応例
+
+```cpp
+void CalculationNode::onFrame(
+    const timespec& ts, const std::vector<double>& frame)
+{
+    const double value = calculate(frame);
+    m_result.setValue(ts, value);
+}
+```
+
+ここでの `m_result` は、前半の例でResultとして登録した `nds::PVVariableIn<double>` です。発行元の時刻を引き継ぎ、DAN用とSDN用に同じ値を2回発行する必要はありません。
+
+下表はXMLを作成する前の対応表です。名称は説明用で、実際のXML要素名や設定ファイルの書式は配布版のサンプルで確認します。
+
+| 供給元PVの例 | 送り先の例 | 設定の意図 |
+|---|---|---|
+| `System-Calculation-Result` | DANの演算結果用Streamer | 演算結果を保存する |
+| `System-Calculation-Result` | SDNのTopic内のValueフィールド | 同じ演算結果を他システムへ配信する |
+| `System-Acquisition-RawData` | DANの波形用Streamer | 必要な場合のみ生波形も保存する |
+
+XMLに指定する名前は、実際に登録されたPV名と照合します。プラグインがXMLに基づいて購読を設定する構成では、同じ接続をアプリケーション側の `subscribeTo()` で重複登録しないようにします。
+
+### 旧システムからの移行チェック
+
+- **既存コード**　DANとSDNの初期化・送信・終了処理を探し、送信直前の変換、時刻付与、エラー処理も洗い出します。Makefileのリンク対象と起動設定も確認します。
+- **データの互換性**　同じ試験データを与え、DANの保存件数・時刻・波形と、SDN受信側でのTopic名・フィールド順・型・値・周期を旧実装と比較します。
+- **処理時間**　発行前後の時間と収集周期を計測します。片方の送信が遅れたときに、もう片方や収集スレッドが待たされるかを確認します。
+- **停止と異常**　送信先の片方だけが利用できない場合の扱い、未送信データの処置、再開時の重複や欠落をテスト環境で確認します。PV更新の成功だけでは、アーカイブへの保存や相手の受信完了は判断できません。
+
+### APIリファレンスと設定例の探し方
+
+| 探したい内容 | 資料・検索箇所 |
+|---|---|
+| XMLの役割と配信条件 | [IAEA発表資料 8ページ][plugins-slide] の `NDS-SDN`、`NDS-DAN` |
+| 管理ノードとプラグインの関係 | [同資料 9ページ][system-slide] の `NDS-system`、[論文 4ページ][plugins-paper] の図3 |
+| 初期の公開版とITER版の違い | [同資料 11ページ][git-slide] と[論文 5ページ][git-paper] の `PROJECT CONTRIBUTORS`、参考文献 [20] |
+| プラグインの実装や設定例 | 論文が案内する[ITER GitのCCSプロジェクト](https://git.iter.org/projects/CCS)（アカウントが必要）。[CODAC公式ページ](https://www.iter.org/machine/supporting-systems/codac/codac-core-system)に登録案内があります。 |
+
+Cosylabの公開APIはNDS CoreのPVや購読の調査に使えます。今回確認した公開資料では、NDS-DAN・NDS-SDN固有のC++ API一覧、XMLスキーマ、実際に起動できる設定一式までは見つかりませんでした。論文にはドライバーパッケージにDoxygen文書やテスト、IOC例を含めたとの記載があります。手元の配布版にも含まれるか確認してみます。
+
+RPMベースのLinux環境では、次のコマンドでインストール済みパッケージと収録ファイルを調べられます。2つ目のコマンドはパッケージ名を置き換えて実行します。
+
+```bash
+rpm -qa | grep -Ei 'nds|dan|sdn'
+rpm -ql '対象のパッケージ名' | grep -Ei 'index\.html|doxygen|example|st\.cmd|\.xml|\.xsd|\.pdf'
+```
+
+パッケージ名から見つからない場合は、インストール先の候補を絞って検索します。
+
+```bash
+find /opt /usr/share/doc -iname '*nds*' 2>/dev/null
+```
+
+既存のIOC例があれば、まず `st.cmd` でロード対象と設定ファイルの指定箇所をたどり、次にXMLと、同梱されていればスキーマ（`.xsd`）を確認すると、利用版で必要な設定を追えます。
+
 ## NDSのAPIリファレンスが公開されている背景
 {: #nds-publication }
 
@@ -281,3 +395,10 @@ NDSは、データ収集機器やタイミング機器のドライバー実装�
 [di]: https://cosylab.github.io/nds3/master/html/classnds_1_1_p_v_delegate_in.html
 [vi]: https://cosylab.github.io/nds3/master/html/classnds_1_1_p_v_variable_in.html
 [vo]: https://cosylab.github.io/nds3/master/html/classnds_1_1_p_v_variable_out.html
+
+[plugins-slide]: https://conferences.iaea.org/event/244/contributions/19751/attachments/10600/15384/Implementation%20of%20the%20Nominal%20Device%20Support%20in%20ITER.pdf#page=8
+[system-slide]: https://conferences.iaea.org/event/244/contributions/19751/attachments/10600/15384/Implementation%20of%20the%20Nominal%20Device%20Support%20in%20ITER.pdf#page=9
+[git-slide]: https://conferences.iaea.org/event/244/contributions/19751/attachments/10600/15384/Implementation%20of%20the%20Nominal%20Device%20Support%20in%20ITER.pdf#page=11
+[plugins-paper]: https://inspirehep.net/files/cfc0db38f54556f082ca18e676707172#page=4
+[driver-paper]: https://inspirehep.net/files/cfc0db38f54556f082ca18e676707172#page=3
+[git-paper]: https://inspirehep.net/files/cfc0db38f54556f082ca18e676707172#page=5
