@@ -9,7 +9,7 @@ tags: [NDSv3, NDS3, ITER, CODAC, "C++", EPICS, PV, Topic, PubSub, Subscription, 
 
 NDSv3で収集・演算・出力を同じプロセスにまとめるとき、どの名前を指定すると、どの値がどこへ届くのでしょうか。電圧と電流を測り、電力を計算して別のPCへ配信する例で追っていきます。
 
-[PVとTopicの基本](#pv-and-topic) ／ [用途別C++ API一覧](#nds-api) ／ [DAN・SDNプラグイン](#nds-plugins)
+[PVとTopicの基本](#pv-and-topic) ／ [コールバックと処理時間](#pv-callback) ／ [用途別C++ API一覧](#nds-api) ／ [DAN・SDNプラグイン](#nds-plugins)
 
 APIをすぐ探すには、Cosylabの[クラス一覧][classes]・[メンバー関数索引][members]・[データ入出力][io]・[収集スレッドの実装例][scope]が便利です。
 
@@ -223,7 +223,7 @@ InとOutは制御システムから見た方向です。デバイスが計測値
 |---|---|---|
 | 接続方向 | PV In → PV Out | PV In → PV In |
 | 受信側のAPI | [subscribeTo()][out] | [replicateFrom()][in] |
-| 発行元が更新されたとき | 受信先の `write()` が呼ばれる | 受信先の入力PVにも値が反映される |
+| 発行元が更新されたとき | 受信先の `write()` が呼ばれる | 複製先の入力PVに転送する。[発行方法による違い](#pv-callback)に注意 |
 | 用途 | 演算、制御、キューへの投入、最新値の取得 | 下位の計測値を上位でも公開 |
 | 適用範囲 | 同一NDSプロセス内、単方向 | 同一NDSプロセス内、単方向 |
 
@@ -237,6 +237,81 @@ InとOutは制御システムから見た方向です。デバイスが計測値
 | 管理ノードにも同じ計測値を持たせる | [PVVariableIn][vi] に複製 |
 
 最新値を読むだけならSubscriptionで足ります。次の読み取りまでに複数回更新されると、最新値だけでは途中のデータを復元できません。
+
+## PVDelegateOutのコールバックと処理時間
+{: #pv-callback }
+
+**収集スレッドで `rawData.setValue(ts, frame)` を呼ぶと、購読先の演算コールバックもその収集スレッドで動きます。** Cosylab公開版の [`b64d8a85`](https://github.com/Cosylab/nds3/tree/b64d8a85b4316e2412f420330c50273e61b6088a) で、発行から受信までのC++実装を追った結果です。ITER配布版の実装やDAN・SDNプラグイン内部のスレッド構成は別途確認が必要です。
+
+### ポーリングが必要なのはどこか
+
+購読を設定すれば、どちらの受信クラスにもNDSが値を届けます。違いは、受け取った値をアプリケーションがいつ使うかです。
+
+| 動作 | PVVariableOut | PVDelegateOut |
+|---|---|---|
+| 発行元が更新したとき | 最新値と時刻を内部に保存 | 登録した関数をその場で呼び出す |
+| アプリケーションが値を使うとき | 自分の周期や別のイベントで `getValue()` を呼ぶ | コールバックの引数を使う |
+| 2回の読み取りの間に3回更新された場合 | 次の読み取りで得られるのは最新の1件 | 通常は更新ごとに計3回呼ばれる |
+| 適した用途 | 画面更新や周期処理で最新値を参照 | フレームごとに演算する、またはキューに渡す |
+
+例えば、1 msごとの測定値を100 msごとに画面に表示するだけなら、表示タイマーで最新値を読めば十分です。全フレームを積算する処理なら、更新ごとにコールバックで受け取る方が自然です。
+
+### setValue()から演算処理まで
+
+| 順序 | 呼び出しと実装ソース | 発行スレッドで進む処理 |
+|---|---|---|
+| 1 | [PVVariableIn::setValue()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableIn.cpp#L45-L59) | 時刻と値を内部実装へ渡す |
+| 2 | [PVVariableInImpl::setValue()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableInImpl.cpp#L47-L66) | 値と時刻を保存し、保存用のロックを解放する |
+| 3 | [購読先の走査](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableInImpl.cpp#L59-L66) | 購読先一覧をロックし、各受信先の `write()` を順に呼ぶ |
+| 4 | [PVDelegateOutImpl::write()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvDelegateOutImpl.cpp#L62-L65) | 登録済みの `m_writer(timestamp, value)` を呼ぶ |
+| 5 | アプリケーションの `onFrame()` | 演算して戻る。残りの購読先の処理も終わると、一覧のロックが解放されて発行元に戻る |
+
+この経路でNDSが受信用スレッドを起動したり、非同期キューを経由したりする処理はありません。**コールバックを呼ぶ部分は関数呼び出しに近くても、発行元が待つ時間にはコールバックの中身まで含まれます。**
+
+例えば `onFrame()` が演算結果を `result.setValue()` で発行すると、その購読先の処理も呼び出しに含まれます。DANとSDNの両方が同じResultを購読していれば、NDSは両者の `write()` を順番に呼びます。どちらを先に呼ぶかに依存しない設計にします。各プラグインが送信処理を別スレッドに渡す場合、ここで待つのは受け渡しまでです。保存やネットワーク送信の完了時点は各プラグインの実装で決まります。
+
+> **再入に注意**　購読先一覧のロックはコールバック中も保持されます。例えばAの更新でBを呼び、Bから同じAへ同期的に再発行すると、同じスレッドが再び同じmutexを取得しようとしてデッドロックするおそれがあります。長時間のI/O待ちや、循環する購読経路も避けます。
+
+### AD変換データのコピーはどこで発生するか
+
+`double` が8バイトの環境で `std::vector<double>` に10,000要素を格納すると、要素だけで80,000バイトになります。1回の呼び出しで何回この配列をコピーするかを、送信と受信に分けて確認します。
+
+| 箇所 | 公開版での配列の扱い |
+|---|---|
+| 発行側の [PVVariableIn::setValue()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableInImpl.cpp#L47-L66) | 内部保存用に `m_value = value` でコピー |
+| 受信側の [PVDelegateOut::write()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvDelegateOutImpl.cpp#L62-L65) | `const T&` で登録関数へ渡す。この引き渡し自体で要素のコピーは発生しない |
+| 受信側の [PVVariableOut::write()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableOutImpl.cpp#L46-L52) | 受信値用のmutexを取得し、内部保存用にコピー |
+| [PVVariableOut::getValue()](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableOutImpl.cpp#L70-L87) | 保存値を戻り値または呼び出し元の変数へコピー |
+
+受信関数も `const std::vector<double>&` で受け取り、その場で演算を終えれば、受信側の追加コピーを抑えられます。**参照渡しで済む範囲はコールバック中です。** 収集ループが同じ配列を再利用する場合、要素へのポインターだけをキューに残すと次の読み取りで内容が変わります。非同期化する場合はキュー側にコピーするか、処理が終わるまで再利用しないバッファを用意します。
+
+### 1 ms周期に収まるかを測る
+
+仮に読み取りが100 µs、演算が300 µs、DANとSDNの受信処理がそれぞれ200 µsと100 µsなら、合計は700 µsです。1 ms周期の残りは300 µsで、ここに配列コピー、購読先の走査、ロック待ち、OSによる実行の遅れなどが加わります。各数値は同じ時間を重複して含めない説明用の仮定で、NDSの実測値ではありません。
+
+```cpp
+// #include <chrono>
+using Clock = std::chrono::steady_clock;
+
+const auto begin = Clock::now();
+rawData.setValue(ts, frame);
+const auto end = Clock::now();
+
+const double elapsedUs =
+    std::chrono::duration<double, std::micro>(end - begin).count();
+```
+
+この `elapsedUs` は同期的に呼ばれた演算と下流の処理を含みます。別に測った演算時間を再度足すと二重計上になります。呼び出し部分だけの負荷を見積もるには、同じ配列長と発行周期で次を比較します。
+
+1. 購読先なしで、発行側の保存などにかかる時間を測る。
+2. 空の `PVDelegateOut` コールバックを1件接続し、購読先の走査と関数呼び出しによる増分を見る。
+3. 実際の演算と下流の購読先を順に追加し、どこで処理時間が増えるかを調べる。
+
+測定値は事前確保した領域に記録し、ループ外で集計します。平均だけでなく、最大値、99パーセンタイル、収集の開始間隔、周期超過回数も確認します。処理時間のばらつきで収集周期を守れない場合は、コールバックでは容量を決めたキューへの受け渡しまでにとどめ、演算を別スレッドに移します。キューが満杯になった場合の扱いも決めておきます。
+
+### setValue()とpush()で複製の扱いが異なる点
+
+[公開APIのreplicateFrom()][in] は `push()` と `setValue()` の両方に言及しています。一方、上記コミットの [setValue()の実装](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvVariableInImpl.cpp#L47-L77) は購読先の出力PVだけを走査し、[push()の実装](https://github.com/Cosylab/nds3/blob/b64d8a85b4316e2412f420330c50273e61b6088a/src/pvBaseInImpl.cpp#L94-L122) は購読先に加えて複製先の入力PVにも転送します。管理ノードに値を複製する場合は、利用版で発行方法ごとに複製先の更新をテストしてください。`push()` には制御システムへの通知処理もあるので、両方を続けて呼ぶと購読先に二重通知するおそれがあります。
 
 ## 初期化と接続
 
@@ -285,7 +360,7 @@ controlData.subscribeTo(result.getFullName());
 systemResult.replicateFrom(result.getFullName());
 ```
 
-最後の行を使う場合は、あらかじめ管理ノードに同じ型の入力PV `systemResult` を追加します。ルートで `root.initialize(this, factory)` を呼ぶと子ノードも登録されます。上の断片は接続関係を示したものです。購読登録と `initialize()` の前後関係は利用版の名前解決のタイミングを確認し、接続が完了してから収集を開始します。
+最後の行は複製先の登録例です。後述の `setValue()` で複製されるかは[利用版の実装を確認](#pv-callback)してください。登録時は、あらかじめ管理ノードに同じ型の入力PV `systemResult` を追加します。ルートで `root.initialize(this, factory)` を呼ぶと子ノードも登録されます。上の断片は接続関係を示したものです。購読登録と `initialize()` の前後関係は利用版の名前解決のタイミングを確認し、接続が完了してから収集を開始します。
 
 ## 用途別のC++ API一覧
 {: #nds-api }
@@ -414,7 +489,7 @@ void OutputNode::onControl(const timespec& ts, const double& value)
 
 ### プロセスを統合するときの注意点
 
-公開APIには、発行元の更新から購読先の `write()` が呼ばれることが記載されています。どのスレッドで実行されるかは利用版で確認してください。収集スレッド上で演算や装置出力まで同期実行される場合、その処理時間が次の読み取りに影響します。
+[公開版のコールバック処理](#pv-callback)は発行スレッドで同期実行されます。プロセス統合前と同じ周期を維持できるか、利用版でも次の項目を確認します。
 
 | 確認項目 | 確認方法 |
 |---|---|
