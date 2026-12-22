@@ -1,19 +1,201 @@
 ---
 layout: post
 title: "ndsノード間通信"
-description: "NDSv3でAD変換データを収集・演算し、装置へ直接出力する構成とDAN・SDNプラグインで保存・配信する構成を紹介します。C++ API一覧とXML設定の確認方法を掲載。"
+description: "NDSv3のPV・PV名・SDN Topicの関係を電圧、電流、電力の例で解説します。ノード間の購読、C++ API一覧、DAN・SDNプラグインの設定と移行手順まで。"
 date: 2026-12-22 00:00:00 +0900
 categories: [NDS]
-tags: [NDSv3, NDS3, ITER, CODAC, "C++", EPICS, PV, Subscription, Replication, NDS-DAN, NDS-SDN, XML]
+tags: [NDSv3, NDS3, ITER, CODAC, "C++", EPICS, PV, Topic, PubSub, Subscription, Replication, NDS-DAN, NDS-SDN, XML]
 ---
 
-別々のプロセスで動かしていた収集・演算・出力を、同じNDSプロセスにまとめる例です。**収集から演算、演算から出力への受け渡しには `subscribeTo()` を使います。** 管理ノードでも下位ノードと同じ計測値を公開したいときは `replicateFrom()` を使います。どちらもNDS Coreの機能で、受け渡しにEPICSやソケット通信を介する必要はありません。
+NDSv3で収集・演算・出力を同じプロセスにまとめるとき、どの名前を指定すると、どの値がどこへ届くのでしょうか。電圧と電流を測り、電力を計算して別のPCへ配信する例で追っていきます。
 
-DANとSDNだけに出力する場合は、[NDS-DANとNDS-SDNプラグイン](#nds-plugins)に、OutputNodeを省いた構成と移行手順をまとめています。
+[PVとTopicの基本](#pv-and-topic) ／ [用途別C++ API一覧](#nds-api) ／ [DAN・SDNプラグイン](#nds-plugins)
 
 APIをすぐ探すには、Cosylabの[クラス一覧][classes]・[メンバー関数索引][members]・[データ入出力][io]・[収集スレッドの実装例][scope]が便利です。
 
 > 本記事はCosylabの公開版NDS3 APIリファレンス（2019年生成）と[ITERの計測システムに関する論文][paper]に基づく設計例です。コードは要点を抜き出したC++の例で、ITERの個別配布版でのビルドや実機動作は未確認です。
+
+## PV・PV名・Topicの関係
+{: #pv-and-topic }
+
+電圧を測ると、画面に `12.3 V` と表示されました。このとき、設定ファイルに書くのは `12.3` でしょうか。それとも `Voltage` でしょうか。
+
+設定で決めるのは、**どの測定項目を、どの配信データの、どの欄に入れるか**です。電圧が12.3 Vから12.4 Vに変わっても、接続設定はそのままです。変わるのは運転中に受け渡す値とその時刻です。
+
+| 用語 | この例での名前・値 | 何を表すか |
+|---|---|---|
+| Node | `Acquisition` | 計測を担当する機能のまとまり |
+| PV（Process Variable） | 電圧を表す `Voltage` | ノードが読み書きや更新通知のために公開するデータ項目 |
+| PV名 | `System-Acquisition-Voltage` | どのノードのどのPVかを指定する内部名の例 |
+| 値 | `12.3` | 今回の計測で得られた数値。単位はV |
+| Topic | `MeasurementData` | SDNで一緒に配信するデータのまとまりとその定義 |
+| Field | `VoltageV` | Topicの中で電圧を格納する欄 |
+| Subscription | 演算側が電圧の更新を購読 | どのデータの更新を受け取るかを登録する仕組み |
+
+### C#のプロパティからPVを考える
+
+C#で収集処理を書くと、次のように測定値をプロパティに持たせることがあります。
+
+```csharp
+class AcquisitionNode
+{
+    public double Voltage { get; set; }
+    public double Current { get; set; }
+}
+```
+
+`acquisition.Voltage` は取得したい項目を指定する式で、そこから読み出した `12.3` が値です。ほかの処理が値の変化を知るには、定期的に読みに行くか、更新を通知する仕組みを追加します。
+
+NDSのPVは、このプロパティに名前を付け、型や単位、説明、タイムスタンプ、更新通知を扱えるようにしたものと考えると理解しやすくなります。WPFで、バインディング元のプロパティを指定しておくと更新通知に応じて表示先に値が渡る感覚に近いでしょう。
+
+[PVの入出力リファレンス][io]では、値を内部に保持する `PVVariable` と、読み書きを利用者の関数に委ねる `PVDelegate` が区別されています。したがって、PVがあっても常にどこかに最新値が保存されているとは限りません。
+
+### 同じVoltageでも、どのノードの電圧かを区別する
+
+例えば、電源と負荷の両方に `Voltage` があるとします。ファイル名が同じでもフォルダーが違えば区別できるのと同じように、PVも親ノードを含めて指定できます。
+
+| 所属 | 短い名前 | 階層を含む内部名の例 |
+|---|---|---|
+| 電源側 | `Voltage` | `System-Supply-Voltage` |
+| 負荷側 | `Voltage` | `System-Load-Voltage` |
+
+C++のメンバー変数名、NDSに登録する名前、外部クライアントが使う名前はそれぞれ別に確認します。
+
+```cpp
+auto m_voltage = acquisition.addChild(
+    nds::PVVariableIn<double>("Voltage"));
+
+auto name = m_voltage.getComponentName();     // Voltage
+auto full = m_voltage.getFullName();          // System-Acquisition-Voltage の例
+auto external = m_voltage.getFullExternalName();
+```
+
+ここで `m_voltage` はC++コード上の変数名です。これを `voltagePV` に書き換えても、登録名の `"Voltage"` は変わりません。一方、親ノードを変更すると内部名も変わり得ます。プロセス統合でノードの階層を変えたら、以前のXMLから参照しているPV名も見直します。詳細は[Baseの名前取得API][base]を参照してください。
+
+### Subscriptionで名前を使うのはいつか
+
+電圧と電流を測り、演算ノードで直流電力を求めます。収集側の電圧PVを `voltage`、演算側で受け取るPVを `inputVoltage` とします。
+
+```cpp
+// 接続時。受け手が発行元のPV名を指定する
+inputVoltage.subscribeTo(voltage.getFullName());
+inputCurrent.subscribeTo(current.getFullName());
+
+// 運転時。収集側が計測時刻と値を発行する
+voltage.setValue(ts, 12.3);
+current.setValue(ts, 1.5);
+```
+
+1. 演算側が `subscribeTo()` で「このPVの更新を受け取る」と登録します。
+2. 収集側が `setValue()` で電圧を更新すると、NDSが購読先の `write()` を呼び出します。収集側で送信先を列挙する必要はありません。
+3. 受信側が `PVDelegateOut` ならコールバックで処理し、`PVVariableOut` なら保持した値を後から読み出せます。
+4. 同じ計測回の電圧と電流がそろったら、演算側は 12.3 V × 1.5 A = **18.45 W** を求め、`power.setValue(ts, 18.45)` で発行します。
+
+[subscribeTo()][out] に渡すのは発行元のPV名です。演算のたびにその名前を検索して値を取りに行くコードを書く必要はありません。
+
+> **2回の更新を1組として扱うには**　電圧だけが先に更新された瞬間、電流は前回の値かもしれません。時刻や計測番号を照合してから演算するか、収集時点で両方を一つの配列にまとめて発行します。後の例で使う `RawData` は、このように1回分をまとめて渡す方法です。
+
+### SDNのTopicは何をまとめるのか
+
+電圧、電流、電力を別のPCへ一緒に送りたいとします。UDP通信のプログラムで送信データの項目をC++の構造体にまとめると、次のような形です。
+
+```cpp
+struct MeasurementData
+{
+    double voltageV;
+    double currentA;
+    double powerW;
+};
+```
+
+この例で、構造体全体に相当する配信単位がTopic、各メンバーに相当するものがFieldです。Topicの定義は繰り返し使い、発行するたびにその回の値を載せます。上の構造体は項目の関係を説明する例で、実際のSDNの通信形式やバイト配置は利用するTopic定義に従います。
+
+MQTTの経験があれば、「名前を指定して、必要な配信を購読する」という考え方は共通です。SDNの設定を読むときは、Topic名に加えて、どのような型のフィールドが並ぶかにも注目します。
+
+### XMLでPVとTopicを結び付ける
+
+`MeasurementData` という一つのTopicに、2つのノードから3つのPVを集めます。次の表の左側がNDSの名前、右側がSDNの定義と、ある計測回の値です。
+
+| NDSの発行元PV | SDNのField | 型の例 | 今回の値 |
+|---|---|---|---:|
+| `System-Acquisition-Voltage` | `VoltageV` | double | 12.3 |
+| `System-Acquisition-Current` | `CurrentA` | double | 1.5 |
+| `System-Calculation-Power` | `PowerW` | double | 18.45 |
+
+PV名、Topic名、Field名を同じ文字列にそろえる必要はありません。XMLで、例えば「演算ノードのPowerを、MeasurementDataのPowerWに入れる」という対応を指定します。[NDSプラグインの論文・図3][plugins-paper]では、各フィールドにNDS PVを購読で接続し、更新時または設定周期でTopicを発行する仕組みが説明されています。
+
+ここで重要なのは、**PVが3回更新されることと、Topicが何回配信されるかは別の問題**だという点です。電圧が届いた直後に配信すると、電力はまだ前回の値かもしれません。演算完了を配信の契機にする場合でも、同じ計測回の電圧・電流が配信側に反映済みかを確認します。
+
+### 同じSubscribeでも、何を購読するのか
+
+<figure style="max-width:500px;margin:1.5em auto">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 375" role="img" aria-label="収集ノードの電圧と電流を演算ノードとNDS-SDNが購読し、演算結果もNDS-SDNへ渡る。NDS-SDNは3項目をまとめたTopicを受信PCへ配信する。" style="width:100%;height:auto;display:block">
+<defs><marker id="nds-flow-tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#296380"/></marker></defs>
+<rect x="2" y="2" width="416" height="258" rx="13" fill="#eff5fa"/>
+<g font-family="sans-serif" text-anchor="middle" font-size="15" fill="#163b54">
+<text x="210" y="26" font-weight="bold">同一プロセス内で PV を購読</text>
+<rect x="14" y="43" width="165" height="67" rx="8" fill="white" stroke="#81a6be"/>
+<rect x="241" y="43" width="165" height="67" rx="8" fill="white" stroke="#81a6be"/>
+<text x="96" y="68" font-weight="bold">収集ノード</text><text x="96" y="92">12.3 V ／ 1.5 A</text>
+<text x="323" y="68" font-weight="bold">演算ノード</text><text x="323" y="92">18.45 W</text>
+<path d="M179 77H240" stroke="#296380" stroke-width="2" marker-end="url(#nds-flow-tip)"/>
+<path d="M96 110V162" stroke="#296380" stroke-width="2" marker-end="url(#nds-flow-tip)"/>
+<path d="M323 110V162" stroke="#296380" stroke-width="2" marker-end="url(#nds-flow-tip)"/>
+<text x="145" y="141">電圧・電流</text><text x="351" y="141">電力</text>
+<rect x="21" y="163" width="378" height="81" rx="9" fill="#134b61"/>
+<g fill="white"><text x="210" y="187" font-weight="bold">NDS-SDN プラグイン</text>
+<text x="210" y="210">Topic　MeasurementData</text>
+<text x="210" y="232">VoltageV：12.3　CurrentA：1.5　PowerW：18.45</text></g>
+<path d="M210 244V321" stroke="#296380" stroke-width="2" marker-end="url(#nds-flow-tip)"/>
+<text x="150" y="291">SDN で配信</text>
+<rect x="56" y="322" width="308" height="48" rx="8" fill="#e0f4ec"/>
+<text x="210" y="352" font-weight="bold">受信側の PC が Topic を購読</text>
+</g>
+</svg>
+</figure>
+
+| 比較する点 | NDS内の購読 | SDN上の購読 |
+|---|---|---|
+| 購読対象 | 個々のPV | Topic |
+| この例の発行者 | 収集ノード、演算ノード | NDS-SDNプラグイン |
+| この例の購読者 | 演算ノード、NDS-SDNプラグイン | 別PCの受信アプリケーション |
+| 何が届くか | 電圧や電力などのPV更新。配列も可 | 電圧・電流・電力をまとめた配信データ |
+| 接続の範囲 | 同一NDSプロセス内 | SDNネットワーク上 |
+
+**NDS-SDNは、NDS側から見るとSubscriber（購読者）、SDN側から見るとPublisher（発行者）です。** この境目を意識すると、資料で「Subscribe」とだけ書かれていても、引数や設定項目がPV名なのかTopic名なのかで読み分けられます。
+
+同じ演算結果を保存したいときは、NDS-DANも電力のPVを購読し、保存用のStreamerに渡します。DANに保存するために、いったんSDNのTopicを受信し直す必要はありません。
+
+### C#風の擬似コードで全体を振り返る
+
+次の例は接続設定と運転時の役割を示す架空のAPIです。実際のNDS-SDNでは、下の `Map` に相当する対応をXMLに記述します。
+
+```csharp
+// 接続時。演算側は2つの測定値を購読する
+Subscribe("System-Acquisition-Voltage", OnVoltage);
+Subscribe("System-Acquisition-Current", OnCurrent);
+
+// SDN側。3つのPVを1つのTopicに集める
+var topic = new Topic("MeasurementData");
+topic.Map("VoltageV", "System-Acquisition-Voltage");
+topic.Map("CurrentA", "System-Acquisition-Current");
+topic.Map("PowerW",   "System-Calculation-Power");
+
+// 運転時。収集側が今回の値を発行する
+PublishPV("System-Acquisition-Voltage", ts, 12.3);
+PublishPV("System-Acquisition-Current", ts, 1.5);
+
+// 演算側。両方の値がそろった時点で呼ばれる想定
+void OnPairReady(DateTime time, double volts, double amps)
+{
+    PublishPV("System-Calculation-Power", time, volts * amps);
+}
+
+// SDN側。設定した送信条件が成立したときに実行する
+void OnPublishTrigger() => topic.Publish();
+```
+
+ここからは収集データを配列の `RawData`、演算結果を `Result` と呼びます。まず装置に直接出力する4ノードの例を示し、後半の[プラグインの節](#nds-plugins)で出力先をDANとSDNに置き換えます。
 
 ## 4つのノードとデータの流れ
 
@@ -106,6 +288,7 @@ systemResult.replicateFrom(result.getFullName());
 最後の行を使う場合は、あらかじめ管理ノードに同じ型の入力PV `systemResult` を追加します。ルートで `root.initialize(this, factory)` を呼ぶと子ノードも登録されます。上の断片は接続関係を示したものです。購読登録と `initialize()` の前後関係は利用版の名前解決のタイミングを確認し、接続が完了してから収集を開始します。
 
 ## 用途別のC++ API一覧
+{: #nds-api }
 
 クラス名のリンクから公開リファレンスの該当箇所を開けます。
 
