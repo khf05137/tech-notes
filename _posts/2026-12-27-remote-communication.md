@@ -10,7 +10,7 @@ tags: ["RemoteCommunication", "Common.Net", "C#", ".NET Framework 4.8", "Telnet"
 
 同じアプリから、旧型の機器にはTelnetとFTPで、新しい機器にはSSHとSCPで接続したい。そんなときに、接続先ごとの違いをXML設定にまとめられるようにしたのが **RemoteCommunication** です。
 
-[GitHub で RemoteCommunication を見る（リポジトリの閲覧権限が必要です）](https://github.com/khf05137/RemoteCommunication)
+[GitHub で RemoteCommunication を見る](https://github.com/khf05137/RemoteCommunication)
 
 ## コマンド実行とファイル転送を別々に選ぶ
 
